@@ -1,13 +1,35 @@
 name: OAS Ollama Auto Login
 
 on:
+  # Triggered by AutoApp.py (Streamlit) right after a successful submit
   workflow_dispatch:
+    inputs:
+      row_number:
+        description: 'Google Sheet row of the submitted application'
+        required: false
+        default: ''
+      sheet_id:
+        description: 'Google Sheet ID (general_applications)'
+        required: false
+        default: ''
+      project_name:
+        description: 'Project name (for the run log only)'
+        required: false
+        default: ''
+  # Safety net: picks up rows whose OAS Status is still PENDING
   schedule:
     - cron: '0 0 * * *'
+
+# One OAS session at a time, queue the rest instead of cancelling them
+concurrency:
+  group: oas-auto-fill
+  cancel-in-progress: false
 
 jobs:
   login:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    run-name: OAS auto-fill - ${{ github.event.inputs.project_name || 'scheduled' }}
 
     steps:
       - name: Checkout repository
@@ -40,12 +62,12 @@ jobs:
           # Start ollama in background
           ollama serve &
           echo "Waiting for Ollama service to start..."
-          
+
           # Quick loop check instead of fixed sleep
           until curl -s http://localhost:11434/api/tags > /dev/null; do
             sleep 1
           done
-          
+
           # Pulls model if missing, or skips instantly if cached locally
           ollama pull moondream
 
@@ -59,6 +81,13 @@ jobs:
         env:
           OAS_EMAIL: ${{ secrets.OAS_EMAIL }}
           OAS_PASSWORD: ${{ secrets.OAS_PASSWORD }}
+          # Same Google OAuth client as the Streamlit app (needed to read the sheet and Drive files)
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+          # Sent by AutoApp.py on submit (empty on scheduled runs)
+          ROW_NUMBER: ${{ github.event.inputs.row_number }}
+          SHEET_ID: ${{ github.event.inputs.sheet_id }}
         run: |
           python login.py
 
@@ -67,6 +96,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: login-snapshots
+          if-no-files-found: ignore
           path: |
             captcha.png
             success_login.png
