@@ -7,6 +7,8 @@ import mimetypes
 import time
 import os
 import pickle
+import re
+import requests
 from urllib.parse import urlencode
 from PIL import Image
 
@@ -407,13 +409,23 @@ def append_row_to_gsheet(sheet_id, values, header):
         row_values = sheet.values().get(spreadsheetId=sheet_id, range="A:A").execute().get("values", [])
         row_num = len(row_values) + 1
 
-    sheet.values().append(
+    append_result = sheet.values().append(
         spreadsheetId=sheet_id,
         range=f"A{row_num}",
         valueInputOption="RAW",
         insertDataOption="INSERT_ROWS",
         body={"values": [values]},
     ).execute()
+
+    # Return the real row number so the OAS background runner knows which row to process
+    try:
+        updated_range = append_result.get("updates", {}).get("updatedRange", "")
+        m = re.search(r"![A-Z]+(\d+)", updated_range)
+        if m:
+            return int(m.group(1))
+    except Exception:
+        pass
+    return row_num
 
 def update_row_in_gsheet(sheet_id, row_index, values):
     sheet = sheets_service.spreadsheets()
@@ -446,8 +458,49 @@ def delete_row_from_gsheet(sheet_id, row_index):
 
 def get_all_gsheet_rows(sheet_id):
     sheet = sheets_service.spreadsheets()
-    result = sheet.values().get(spreadsheetId=sheet_id, range="A:AD").execute()
+    result = sheet.values().get(spreadsheetId=sheet_id, range="A:AI").execute()
     return result.get("values", [])
+
+# --------- GitHub Actions Trigger (OAS Portal Auto-Fill) ---------
+def trigger_github_actions(row_number, sheet_id, project_name):
+    """Dispatches the OAS auto-fill workflow. Returns (ok: bool, message: str).
+    Needs in Streamlit secrets:
+        [github]
+        token = "github_pat_..."      # fine-grained PAT, Actions: Read and write
+        repo = "owner/repo"
+        workflow = "oas_login.yml"    # optional
+        ref = "main"                  # optional
+    """
+    try:
+        gh = dict(st.secrets["github"])
+        token = gh["token"]
+        repo = gh["repo"]
+    except Exception:
+        return False, "GitHub secrets not configured (add [github] token and repo in Streamlit secrets)."
+
+    workflow = gh.get("workflow", "oas_login.yml")
+    ref = gh.get("ref", "main")
+    url = f"https://api.github.com/repos/{repo}/actions/workflows/{workflow}/dispatches"
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {token}",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    payload = {
+        "ref": ref,
+        "inputs": {
+            "row_number": str(row_number),
+            "sheet_id": str(sheet_id),
+            "project_name": str(project_name)[:100],
+        },
+    }
+    try:
+        resp = requests.post(url, headers=headers, json=payload, timeout=20)
+        if resp.status_code == 204:
+            return True, f"OAS auto-fill started in background for row {row_number}. It will log in and save as draft."
+        return False, f"GitHub returned {resp.status_code}: {resp.text[:200]}"
+    except Exception as e:
+        return False, f"Could not reach GitHub: {e}"
 
 # --------- PDF Generation Helper ---------
 def generate_project_summary_pdf(evcs_models):
@@ -1531,6 +1584,39 @@ if nav_selection == "ST Application":
                         }
                         bahagian_g_json = json.dumps(bahagian_g_data)
 
+                        # Process Bahagian A, B, D Data (needed by the OAS auto-fill runner)
+                        bahagian_a_json = json.dumps({"maklumat_pemohon": bahagian_a_info})
+
+                        sistem_agihan_list = []
+                        if sistem_agihan_pendawaian: sistem_agihan_list.append("Pendawaian dalaman")
+                        if sistem_agihan_kabel: sistem_agihan_list.append("Kabel bawah tanah")
+                        if sistem_agihan_talian: sistem_agihan_list.append("Talian atas")
+                        if sistem_agihan_lain_check and sistem_agihan_lain:
+                            sistem_agihan_list.append(f"Lain-lain: {sistem_agihan_lain}")
+
+                        bahagian_b_data = {
+                            "pengagihan": pengagihan_check,
+                            "jumlah_keupayaan_kw": jumlah_keupayaan,
+                            "kehendak_maksimum_kw": kehendak_maksimum,
+                            "punca_bekalan": punca_bekalan,
+                            "punca_bekalan_lain": punca_bekalan_lain,
+                            "tarif_kehendak_max": tarif_kehendak_max,
+                            "tarif_puncak": tarif_puncak,
+                            "tarif_luar_puncak": tarif_luar_puncak,
+                            "jumlah_tenaga_sebulan": jumlah_tenaga_sebulan,
+                            "bilangan_incomers": bilangan_incomers,
+                            "nama_pencawang": nama_pencawang,
+                            "voltan_punca_bekalan": voltan_punca_bekalan,
+                            "voltan_pengagihan": voltan_pengagihan,
+                            "sistem_agihan": sistem_agihan_list,
+                            "loji_janakuasa": loji_janakuasa,
+                            "caj_sambungan": caj_sambungan,
+                            "pembekalan": edited_pembekalan_df.to_dict("records"),
+                        }
+                        bahagian_b_json = json.dumps(bahagian_b_data)
+
+                        bahagian_d_json = json.dumps({"maklumat": bahagian_d_info})
+
                         # For backward compatibility with single columns in sheet, take primary model info
                         primary_model = st.session_state.evcs_models[0] if st.session_state.evcs_models else {}
 
@@ -1546,7 +1632,9 @@ if nav_selection == "ST Application":
                             pdf_link,
                             c_checklist_json, c_competent_json,
                             bahagian_e_json,
-                            bahagian_f_json, bahagian_g_json
+                            bahagian_f_json, bahagian_g_json,
+                            bahagian_a_json, bahagian_b_json, bahagian_d_json,
+                            "PENDING", ""   # AH = OAS Status (updated by GitHub runner), AI = OAS Updated
                         ]
 
                         header = [
@@ -1559,17 +1647,28 @@ if nav_selection == "ST Application":
                             "Project Summary PDF Link",
                             "Bahagian C Senarai Semak (JSON)", "Bahagian C Orang Kompeten (JSON)",
                             "Bahagian E Maklumat Permohonan (JSON)",
-                            "Bahagian F Pengakuan (JSON)", "Bahagian G Pengesahan (JSON)"
+                            "Bahagian F Pengakuan (JSON)", "Bahagian G Pengesahan (JSON)",
+                            "Bahagian A Maklumat (JSON)", "Bahagian B Maklumat (JSON)", "Bahagian D Maklumat (JSON)",
+                            "OAS Status", "OAS Updated"
                         ]
 
                         gsheet_id = find_or_create_gsheet("general_applications", FOLDER_ID)
                         
                         if overwrite and st.session_state.edit_row_idx:
                             update_row_in_gsheet(gsheet_id, st.session_state.edit_row_idx, row)
+                            oas_row = st.session_state.edit_row_idx
                             st.success(f"Application Overwritten Successfully (Row {st.session_state.edit_row_idx})!")
                         else:
-                            append_row_to_gsheet(gsheet_id, row, header)
+                            oas_row = append_row_to_gsheet(gsheet_id, row, header)
                             st.success("New Application Submitted Successfully!")
+
+                        # --- Trigger GitHub Actions background runner (OAS login + auto-fill + Simpan Draf) ---
+                        if oas_row:
+                            ok_dispatch, dispatch_msg = trigger_github_actions(oas_row, gsheet_id, project_name)
+                            if ok_dispatch:
+                                st.info(f"🤖 {dispatch_msg}")
+                            else:
+                                st.warning(f"⚠️ Saved to Google Drive/Sheets, but OAS auto-fill was not started: {dispatch_msg}")
 
                         st.session_state.update({
                             "app_mode": "existing",
@@ -1603,7 +1702,7 @@ if nav_selection == "ST Application":
                                 }
                             ]
                         })
-                        time.sleep(1.5)
+                        time.sleep(4)
                         st.rerun()
                     except Exception as e:
                         st.error(f"Error during submission: {e}")
