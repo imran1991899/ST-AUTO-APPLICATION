@@ -1,4 +1,5 @@
 name: OAS Ollama Auto Login
+run-name: OAS auto-fill - ${{ github.event.inputs.project_name || 'scheduled' }}
 
 on:
   # Triggered by AutoApp.py (Streamlit) right after a successful submit
@@ -29,7 +30,6 @@ jobs:
   login:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    run-name: OAS auto-fill - ${{ github.event.inputs.project_name || 'scheduled' }}
 
     steps:
       - name: Checkout repository
